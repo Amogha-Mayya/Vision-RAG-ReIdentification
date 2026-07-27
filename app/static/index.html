@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Occlusion-Aware Person Re-ID</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="page">
+    <header>
+      <h1>Person Re-ID <span>· occlusion-aware retrieval</span></h1>
+      <p class="subtitle">Upload a probe image, tell it what's actually visible, and it will search only the matching region index.</p>
+    </header>
+
+    <section class="panel">
+      <div class="upload-row">
+        <label class="file-drop" id="dropLabel">
+          <input type="file" id="probeInput" accept="image/*" hidden />
+          <span id="dropText">Click to choose a probe image</span>
+          <img id="previewImg" style="display:none" />
+        </label>
+
+        <div class="controls">
+          <div class="field">
+            <label>Visible region</label>
+            <select id="regionSelect">
+              <option value="full">Full body (no occlusion)</option>
+              <option value="upper">Upper body only</option>
+              <option value="lower">Lower body only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Top-K</label>
+            <input type="number" id="topKInput" value="5" min="1" max="20" />
+          </div>
+          <button id="searchBtn">Search</button>
+        </div>
+      </div>
+      <p id="statusMsg" class="status"></p>
+    </section>
+
+    <section id="resultsSection" class="results" style="display:none">
+      <h2>Retrieved candidates</h2>
+      <div id="candidateGrid" class="grid"></div>
+
+      <h2>LLM reasoning (title matching)</h2>
+      <pre id="reasoningBox" class="reasoning"></pre>
+    </section>
+  </div>
+
+  <script src="/static/script.js"></script>
+</body>
+</html>
