@@ -1,165 +1,242 @@
-# Occlusion-Aware Person Re-ID — RAG-style Pipeline
+# Severity-Aware Multimodal Person Re-ID — RAG + Gait Fusion Pipeline
 
-A retrieval-augmented pipeline for person re-identification. Instead of
-retrieving text chunks like a normal RAG app, it retrieves **body-region
-vectors** (upper / lower / full) — so an occluded probe only ever
-searches the region that's actually visible — then uses an LLM to
-reason over the retrieved candidates' titles and re-rank them.
+A retrieval-augmented pipeline for **occlusion-aware person re-identification** that combines **appearance**, **gait**, and **LLM reasoning**. Instead of relying solely on RGB appearance, the system automatically estimates **occlusion severity**, determines which body regions are reliable, retrieves candidates using both appearance and gait embeddings, and performs an interpretable LLM-based re-ranking.
 
 ```
-Extraction  →  Indexing (build once)  →  Retrieval  →  Generation
-(region split   (FAISS vector store,      (region-      (title
- + CLIP embed)   saved to disk)            routed         generation +
-                                            search)        title matching)
+Extraction  →  Indexing (build once)  →  Retrieval  →  Reasoning
+(appearance,   (FAISS vector stores      (appearance +   (LLM fusion &
+ gait,          persisted to disk)        gait search)    re-ranking)
+ severity)
 ```
 
-## Project layout
+## Project Layout
 
 ```
-person_reid_rag/
-├── config.py                      # all paths/constants in one place
+severity_reid_rag/
+├── config.py
 ├── requirements.txt
-├── .env.example                   # copy to .env, add your OpenAI key
+├── .env.example
 ├── data/
-│   ├── gallery/                   # <- put Market-1501 bounding_box_test images here
-│   └── probe/                     # <- optional: put query/ images here for quick testing
-├── vector_store/                  # created by the build script — the persisted index
+│   ├── gallery/
+│   ├── probe/
+│   ├── casia_b/
+│   └── ou_mvlp/
+├── vector_store/
+│   ├── upper.faiss
+│   ├── lower.faiss
+│   ├── full.faiss
+│   ├── gait.faiss
+│   └── metadata.json
 ├── src/
 │   ├── extraction/
-│   │   ├── region_split.py        # splits a person image into upper/lower/full crops
-│   │   └── feature_extractor.py   # CLIP embeddings (free, local, singleton model)
+│   │   ├── region_split.py
+│   │   ├── appearance_encoder.py
+│   │   ├── gait_encoder.py
+│   │   └── severity_transformer.py
+│   │
 │   ├── indexing/
-│   │   ├── build_index.py         # walks gallery, embeds, builds FAISS indexes
-│   │   └── store.py                # VectorStore: save()/load() so it's built ONCE
+│   │   ├── build_index.py
+│   │   └── store.py
+│   │
 │   ├── generation/
-│   │   ├── title_generator.py     # generates a short text "title" per region (cached)
-│   │   └── reid_reasoner.py       # LLM re-ranks top-k candidates by title match
-│   └── pipeline.py                # wires extraction -> retrieval -> generation together
+│   │   ├── title_generator.py
+│   │   └── reid_reasoner.py
+│   │
+│   ├── fusion/
+│   │   └── modality_fusion.py
+│   │
+│   └── pipeline.py
+│
 ├── app/
-│   ├── server.py                  # FastAPI backend, loads the store ONCE at startup
-│   └── static/                    # minimal HTML/CSS/JS UI (upload image, see results)
+│   ├── server.py
+│   └── static/
+│
 └── scripts/
-    └── build_gallery_index.py     # run this once to build the vector store
+    └── build_gallery_index.py
 ```
 
-## Why it's split into separate files (not one script)
-- **`extraction/`** never talks to OpenAI — swap the CLIP model or region-split logic
-  without touching anything else.
-- **`indexing/`** is the only place that writes to disk / owns FAISS — the rest of the
-  app just calls `VectorStore.load()`.
-- **`generation/`** is the only place that calls OpenAI — easy to audit/cap cost, and
-  easy to swap `gpt-4o-mini` for another model later.
-- **`pipeline.py`** is the one place all three are wired together, used by both the
-  FastAPI server and (if you want) a plain CLI script.
-- **`app/`** is presentation only — it never contains business logic, so the same
-  pipeline could later be reused behind a CLI, a Streamlit app, or a batch eval script.
+## Overview
 
-## Setup
+Traditional person Re-ID systems depend entirely on visual appearance, making them vulnerable to:
 
-```bash
-cd person_reid_rag
-python -m venv venv && source venv/bin/activate      # optional but recommended
-pip install -r requirements.txt --break-system-packages
+* Heavy occlusion
+* Clothing changes
+* Unknown visible body regions
 
-cp .env.example .env
-# edit .env and paste your OPENAI_API_KEY
+This project introduces an **Occlusion Severity Transformer** that estimates which body regions are visible and how reliable they are. The system dynamically combines **appearance** and **gait** information before performing an interpretable LLM-based re-ranking.
+
+---
+
+## Pipeline
+
+```
+                   Query Video / Image
+                           │
+          ┌────────────────┴────────────────┐
+          │                                 │
+          ▼                                 ▼
+ Occlusion Severity Transformer      CLIP Appearance Encoder
+          │                                 │
+          ▼                                 ▼
+  Visible Regions & Severity      Appearance Embedding
+          │
+          ▼
+      Gait Encoder
+          │
+          ▼
+     Gait Embedding
+          │
+     ┌────┴───────────────┐
+     ▼                    ▼
+Appearance FAISS      Gait FAISS
+     │                    │
+     └──────────┬─────────┘
+                ▼
+      Top-K Candidate Retrieval
+                │
+                ▼
+   Retrieve Candidate Descriptions
+                │
+                ▼
+        LLM Fusion & Re-ranking
+                │
+                ▼
+        Final Person Ranking
 ```
 
-## Get the data in place
+---
 
-You already have Market-1501 extracted with these folders:
-`bounding_box_test`, `bounding_box_train`, `gt_bbox`, `gt_query`, `query`.
+## Key Components
 
-Map them like this:
+### Appearance Encoder
 
-| Market-1501 folder     | Use it as                              |
-|-------------------------|-----------------------------------------|
-| `bounding_box_test`     | **gallery** — copy (or symlink) into `data/gallery/` |
-| `query`                 | **probes** — copy into `data/probe/` (optional, for CLI testing) |
-| `bounding_box_train`, `gt_bbox`, `gt_query` | not used by this prototype |
+* Extracts upper, lower and full-body embeddings using CLIP/OpenCLIP.
+* Stores embeddings in dedicated FAISS indexes.
+* Provides robust appearance-based retrieval.
 
-```bash
-# fastest option: symlink instead of copying gigabytes of files
-ln -s /path/to/Market-1501/bounding_box_test/* data/gallery/
-ln -s /path/to/Market-1501/query/* data/probe/
+---
+
+### Occlusion Severity Transformer
+
+Predicts:
+
+* Visible body regions
+* Occlusion severity
+* Confidence scores
+
+Example output:
+
+```
+Upper Body : 92% Occluded
+Middle Body: 18% Occluded
+Lower Body : 5% Occluded
 ```
 
-## Step 1 — Build the vector store (run once)
+These predictions determine how much the system should trust appearance features.
 
-```bash
-python scripts/build_gallery_index.py --gallery data/gallery --limit 300
-```
+---
 
-- `--limit 300` indexes only the first 300 images — do this first to sanity-check
-  everything works before indexing the full ~19,000-image gallery.
-- Junk identities (`-1`, `0000`) are filtered out automatically.
-- By default this uses **free zero-shot CLIP attribute titles** (no OpenAI calls at all).
-  To use real LLM-generated captions instead (small cost, cached so it's never repeated),
-  set `USE_LLM_TITLES=true` in `.env` before running this step.
-- Output goes to `vector_store/` — `upper.faiss`, `lower.faiss`, `full.faiss`,
-  `metadata.json`, and (if LLM titles were used) `title_cache.json`.
+### Gait Encoder
 
-Re-run this script only when the gallery contents change. The running app never
-rebuilds the index itself.
+Learns clothing-invariant gait embeddings from walking sequences.
 
-## Step 2 — Start the app
+Unlike appearance, gait remains relatively stable even when:
 
-```bash
-uvicorn app.server:app --reload --port 8000
-```
+* Clothes change
+* Illumination varies
+* Cameras differ
 
-Open **http://localhost:8000** in a browser. This loads the vector store into memory
-**exactly once**, at startup (see the log line `[pipeline] loading vector store (one
-time) ...`) — every search request after that just reads from RAM.
+Each gallery identity therefore stores:
 
-## Step 3 — Use the UI
+* Upper-body embedding
+* Lower-body embedding
+* Full-body embedding
+* Gait embedding
 
-1. Upload a probe image (use one from `data/probe/`, or crop a full-body image
-   yourself to simulate occlusion — see below).
-2. Select which region is actually **visible** in that probe: full body, upper only,
-   or lower only.
-3. Click Search. You'll see:
-   - The top-k gallery candidates from that region's index only, with similarity
-     score and title.
-   - A short LLM re-ranking with a one-line reason per candidate ("Title Matching").
+---
 
-### Simulating occlusion (Market-1501 has no natural occlusion)
-```python
-from PIL import Image
-img = Image.open("data/probe/0004_c1s6_016996_00.jpg")
-w, h = img.size
-img.crop((0, int(h * 0.45), w, h)).save("data/probe/occluded_lower_example.jpg")
-```
-Upload `occluded_lower_example.jpg` and select **"Lower body only"** in the UI.
+### Multimodal Retrieval
 
-## Cost control (you mentioned ~$3 budget)
+Instead of searching a single vector database, the system performs retrieval over multiple modalities.
 
-| Stage | Cost |
-|---|---|
-| CLIP embeddings (extraction) | $0 — fully local |
-| Zero-shot attribute titles (default) | $0 |
-| LLM titles (`USE_LLM_TITLES=true`) | small, once per image, cached forever after |
-| Title matching re-rank (every search) | tiny text-only call, few hundred tokens, `gpt-4o-mini` |
+Appearance retrieval:
 
-With the default settings (free titles, LLM only at the final re-rank step), you can
-run **hundreds of searches** inside a $3 budget. If `OPENAI_API_KEY` isn't set at all,
-the app still works end-to-end — it just shows the raw FAISS ranking with a note that
-LLM re-ranking was skipped.
+* Upper
+* Lower
+* Full
 
-## Known limitations (be upfront about these)
-- **No real gait.** Market-1501/Occluded-Duke are still-image datasets, not video —
-  real gait needs CASIA-B/OU-MVLP + a model like GaitSet/OpenGait. Would slot in as a
-  4th vector store (`gait.faiss`) alongside upper/lower/full.
-- **Region split is a naive pixel crop** (top/bottom %), not a human-parsing model.
-  Fine for a prototype; swap in SCHP (Self-Correction Human Parsing) for production.
-- **No natural occlusion in Market-1501** — occlusion is simulated by cropping. Move to
-  **Occluded-Duke** (1,110 IDs, ground-truth occluded/non-occluded splits) once this
-  pipeline is validated, for a real evaluation.
+Gait retrieval:
 
-## Extending toward a full evaluation
-- Add an `eval/` script computing mAP / Rank-1 on Occluded-Duke's test split, comparing
-  full-body-only retrieval vs. region-routed retrieval.
-- Add a human-parsing model in `src/extraction/region_split.py` behind the same function
-  signature — nothing downstream needs to change.
-- Add a `gait/` extraction module once you have video clips, writing into a 4th FAISS
-  index the same way `store.py` already handles upper/lower/full.
+* Walking signature
+
+Candidates from both searches are merged before the reasoning stage.
+
+---
+
+### LLM Re-ranking
+
+The LLM receives:
+
+* Occlusion severity
+* Appearance similarities
+* Gait similarities
+* Candidate descriptions
+
+Rather than applying fixed fusion weights, it reasons about which modality should be trusted for the current query.
+
+Example:
+
+> Probe has 88% upper-body occlusion. Appearance information is unreliable, while gait similarity remains high. Candidate 2 is therefore ranked above Candidate 1 despite a slightly lower appearance similarity.
+
+This provides both improved interpretability and explainable retrieval decisions.
+
+---
+
+## Datasets
+
+| Dataset           | Purpose                              |
+| ----------------- | ------------------------------------ |
+| CASIA-B           | Occlusion estimation & gait learning |
+| OU-MVLP           | Large-scale gait evaluation          |
+| Market-1501       | Appearance-based Re-ID               |
+| Occluded-DukeMTMC | Occluded person Re-ID evaluation     |
+
+---
+
+## Why This Architecture?
+
+Unlike traditional Re-ID pipelines, this system:
+
+* Automatically estimates visible body regions.
+* Uses occlusion severity instead of manual region selection.
+* Combines appearance and gait features.
+* Dynamically adapts modality importance.
+* Produces interpretable rankings through LLM reasoning.
+
+---
+
+## Future Work
+
+* Human parsing instead of simple body-region splitting.
+* Temporal transformers for video-based gait.
+* Adaptive learned modality fusion.
+* Cross-domain person Re-ID.
+* Benchmark evaluation on Occluded-Duke and MSMT17.
+
+---
+
+## Technologies
+
+* PyTorch
+* CLIP / OpenCLIP
+* Vision Transformers
+* FAISS
+* FastAPI
+* Large Language Models
+* Python
+
+---
+
+## Research Contribution
+
+This work proposes a **severity-aware multimodal person re-identification framework** where an occlusion estimation transformer guides the fusion of appearance and gait representations. Retrieved candidates are further refined using LLM-based semantic reasoning, enabling both robust retrieval under severe occlusion and interpretable ranking decisions. The framework combines occlusion estimation, multimodal retrieval, and explainable LLM reasoning into a unified RAG-inspired architecture.
